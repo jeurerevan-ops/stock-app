@@ -1,11 +1,13 @@
 import streamlit as st
 import yfinance as yf
 
+st.set_page_config(page_title="Stock Signal", page_icon="📈")
 st.title("Stock Signal")
 symbol = st.text_input("NSE symbol", "RELIANCE").strip().upper()
 
 df = yf.download(symbol + ".NS", period="1y", auto_adjust=True,
                  multi_level_index=False)
+df = df.dropna(subset=["Close"])   # रिकामे भाव काढा
 
 if len(df) < 50:
     st.error("Data मिळाला नाही, symbol तपासा")
@@ -20,13 +22,14 @@ loss = (-d.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
 rsi = (100 - 100 / (1 + gain / loss)).iloc[-1]
 
 last = df.iloc[-1]
-if last.SMA20 < last.SMA50:
-    signal = "AVOID / SELL zone"
-elif rsi < 70:
-    signal = "BUY zone"
-else:
-    signal = "WAIT"
+st.metric(f"भाव ({df.index[-1]:%d-%m-%Y})", f"₹{last.Close:.2f}")
 
-st.metric("Last price", f"₹{last.Close:.2f}")
-st.write(f"RSI: {rsi:.1f} | Signal: **{signal}** (untested)")
+if last.SMA20 < last.SMA50:
+    st.error("🔴 AVOID: भावाचा कल सध्या खाली आहे")
+elif rsi < 70:
+    st.success("🟢 BUY zone: भावाचा कल सध्या वर आहे")
+else:
+    st.warning("🟡 WAIT: भाव खूप पटकन वाढलाय")
+
+st.caption(f"RSI: {rsi:.1f} | हा signal अजून तपासलेला नाही")
 st.line_chart(df[["Close", "SMA20", "SMA50"]])
