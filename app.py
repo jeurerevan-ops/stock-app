@@ -872,3 +872,362 @@ if st.button(
             "या Mode साठी Stock Data उपलब्ध नाही."
         )
         
+# ==========================================
+# PAPER TRADING SYSTEM
+# ==========================================
+
+st.divider()
+st.header("💰 Paper Trading")
+
+st.caption(
+    "फक्त सरावासाठी. खरे पैसे वापरले जात नाहीत. "
+    "Trades या browser session पुरते आहेत."
+)
+
+# ---------- Virtual Account ----------
+
+if "paper_cash" not in st.session_state:
+    st.session_state.paper_cash = 10000.0
+
+if "paper_positions" not in st.session_state:
+    st.session_state.paper_positions = {}
+
+if "paper_history" not in st.session_state:
+    st.session_state.paper_history = []
+
+# ---------- Account Summary ----------
+
+positions = st.session_state.paper_positions
+
+current_key = f"{mode}|{symbol}"
+
+position = positions.get(current_key)
+
+cash = st.session_state.paper_cash
+
+# Mark-to-market: selected stock uses latest available price.
+# Other positions use their last recorded price.
+market_value = 0.0
+
+for key, pos in positions.items():
+
+    if key == current_key:
+        pos["last_price"] = price
+
+    market_value += (
+        pos["quantity"] * pos["last_price"]
+    )
+
+total_equity = cash + market_value
+
+a, b, c = st.columns(3)
+
+a.metric(
+    "Virtual Cash",
+    f"₹{cash:,.2f}"
+)
+
+b.metric(
+    "Positions Value",
+    f"₹{market_value:,.2f}"
+)
+
+c.metric(
+    "Total Equity",
+    f"₹{total_equity:,.2f}"
+)
+
+st.metric(
+    "Total P/L",
+    f"₹{total_equity - 10000:,.2f}"
+)
+
+# ---------- Paper Buy ----------
+
+st.subheader("🟢 Paper Buy")
+
+st.write(f"Stock: **{symbol}**")
+st.write(f"Mode: **{mode}**")
+
+st.write(
+    f"शेवटचा उपलब्ध भाव: ₹{price:,.2f}"
+)
+
+st.caption(
+    "खाली Entry Price स्वतः तपासून टाका. "
+    "Yahoo Finance चा भाव live असेलच असे नाही."
+)
+
+buy_price = st.number_input(
+    "Paper Entry Price ₹",
+    min_value=0.01,
+    value=float(round(max(price, 0.01), 2)),
+    step=0.05,
+    key="paper_buy_price"
+)
+
+buy_qty = st.number_input(
+    "किती Shares खरेदी करायचे?",
+    min_value=1,
+    value=1,
+    step=1,
+    key="paper_buy_qty"
+)
+
+paper_sl = st.number_input(
+    "Stop-loss ₹",
+    min_value=0.0,
+    value=float(round(stop_loss, 2)),
+    key="paper_sl"
+)
+
+paper_target = st.number_input(
+    "Target ₹",
+    min_value=0.0,
+    value=float(round(target, 2)),
+    key="paper_target"
+)
+
+buy_cost = buy_price * buy_qty
+
+st.write(
+    f"एकूण Paper Buy Value: **₹{buy_cost:,.2f}**"
+)
+
+if st.button(
+    "🟢 PAPER BUY",
+    use_container_width=True,
+    type="primary"
+):
+
+    if current_key in positions:
+
+        st.warning(
+            "या Stock आणि Mode मध्ये आधीच "
+            "Position आहे. आधी ती बंद कर."
+        )
+
+    elif buy_cost > st.session_state.paper_cash:
+
+        st.error(
+            "Virtual Balance अपुरा आहे."
+        )
+
+    elif paper_sl >= buy_price or (
+        paper_target > 0 and paper_target <= buy_price
+    ):
+
+        st.error(
+            "Long Trade साठी Stop-loss Entry खाली "
+            "आणि Target Entry वर असायला हवा."
+        )
+
+    else:
+
+        st.session_state.paper_cash -= buy_cost
+
+        positions[current_key] = {
+            "symbol": symbol,
+            "mode": mode,
+            "quantity": int(buy_qty),
+            "entry": float(buy_price),
+            "last_price": float(buy_price),
+            "stop_loss": float(paper_sl),
+            "target": float(paper_target),
+            "entry_time": str(pd.Timestamp.now())
+        }
+
+        st.success(
+            f"✅ Paper Buy नोंदवला: "
+            f"{buy_qty} {symbol} @ ₹{buy_price:.2f}"
+        )
+
+        st.rerun()
+
+# ---------- Open Positions ----------
+
+st.divider()
+st.subheader("📊 Open Positions")
+
+if positions:
+
+    position_rows = []
+
+    for key, pos in positions.items():
+
+        pnl = (
+            pos["last_price"] - pos["entry"]
+        ) * pos["quantity"]
+
+        position_rows.append({
+            "Stock": pos["symbol"],
+            "Mode": pos["mode"],
+            "Qty": pos["quantity"],
+            "Entry ₹": pos["entry"],
+            "Last ₹": pos["last_price"],
+            "Stop ₹": pos["stop_loss"],
+            "Target ₹": pos["target"],
+            "P/L ₹": round(pnl, 2)
+        })
+
+    st.dataframe(
+        pd.DataFrame(position_rows),
+        hide_index=True,
+        use_container_width=True
+    )
+
+else:
+
+    st.info("सध्या कोणतीही Paper Position नाही.")
+
+# ---------- Paper Sell ----------
+
+st.divider()
+st.subheader("🔴 Paper Sell")
+
+if positions:
+
+    sell_key = st.selectbox(
+        "बंद करायची Position निवडा",
+        list(positions.keys()),
+        format_func=lambda k: (
+            f"{positions[k]['symbol']} | "
+            f"{positions[k]['mode']}"
+        )
+    )
+
+    sell_pos = positions[sell_key]
+
+    sell_price = st.number_input(
+        "Paper Exit Price ₹",
+        min_value=0.01,
+        value=float(
+            round(max(sell_pos["last_price"], 0.01), 2)
+        ),
+        step=0.05,
+        key="paper_sell_price"
+    )
+
+    sell_value = (
+        sell_price * sell_pos["quantity"]
+    )
+
+    trade_pnl = (
+        sell_price - sell_pos["entry"]
+    ) * sell_pos["quantity"]
+
+    st.metric(
+        "या Trade चा अंदाजे P/L",
+        f"₹{trade_pnl:,.2f}"
+    )
+
+    if st.button(
+        "🔴 PAPER SELL",
+        use_container_width=True
+    ):
+
+        st.session_state.paper_cash += sell_value
+
+        st.session_state.paper_history.append({
+            "Stock": sell_pos["symbol"],
+            "Mode": sell_pos["mode"],
+            "Qty": sell_pos["quantity"],
+            "Entry ₹": sell_pos["entry"],
+            "Exit ₹": float(sell_price),
+            "P/L ₹": round(trade_pnl, 2),
+            "Entry Time": sell_pos["entry_time"],
+            "Exit Time": str(pd.Timestamp.now())
+        })
+
+        del positions[sell_key]
+
+        st.success(
+            f"✅ Paper Sell पूर्ण. "
+            f"P/L: ₹{trade_pnl:,.2f}"
+        )
+
+        st.rerun()
+
+else:
+
+    st.info("Sell करण्यासाठी Position नाही.")
+
+# ---------- Trade History ----------
+
+st.divider()
+st.subheader("📋 Paper Trade History")
+
+history = st.session_state.paper_history
+
+if history:
+
+    history_df = pd.DataFrame(history)
+
+    st.dataframe(
+        history_df,
+        hide_index=True,
+        use_container_width=True
+    )
+
+    completed = len(history_df)
+
+    wins = int(
+        (history_df["P/L ₹"] > 0).sum()
+    )
+
+    win_rate = wins / completed * 100
+
+    realised_pnl = history_df["P/L ₹"].sum()
+
+    a, b, c = st.columns(3)
+
+    a.metric("Trades", completed)
+
+    b.metric(
+        "Win Rate",
+        f"{win_rate:.1f}%"
+    )
+
+    c.metric(
+        "Realised P/L",
+        f"₹{realised_pnl:,.2f}"
+    )
+
+    st.download_button(
+        "📥 Download Trade History CSV",
+        data=history_df.to_csv(index=False).encode("utf-8-sig"),
+        file_name="paper_trades.csv",
+        mime="text/csv",
+        use_container_width=True
+    )
+
+else:
+
+    st.info("अजून कोणताही Trade पूर्ण झालेला नाही.")
+
+# ---------- Reset ----------
+
+st.divider()
+
+confirm_reset = st.checkbox(
+    "मला Paper Account Reset करायचा आहे"
+)
+
+if st.button(
+    "🔄 Reset Paper Account",
+    disabled=not confirm_reset,
+    use_container_width=True
+):
+
+    st.session_state.paper_cash = 10000.0
+    st.session_state.paper_positions = {}
+    st.session_state.paper_history = []
+
+    st.rerun()
+
+st.caption(
+    "Paper Buy/Sell फक्त नोंदी आहेत. "
+    "Stop-loss किंवा Target वर Auto Sell होत नाही. "
+    "Brokerage, taxes आणि slippage धरलेले नाहीत. "
+    "Session बंद झाल्यास नोंदी नष्ट होऊ शकतात."
+)
