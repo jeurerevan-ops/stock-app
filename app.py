@@ -64,7 +64,7 @@ capital = st.number_input(
 )
 
 risk_pct = st.slider(
-    "एका Trade साठी नियोजित Risk %",
+    "एका Trade साठी Risk %",
     0.25, 2.0, 1.0, 0.25
 )
 
@@ -84,7 +84,11 @@ if os.path.exists("EQUITY_L.csv"):
 
 if names:
     opts = list(names)
-    default = opts.index("RELIANCE") if "RELIANCE" in opts else 0
+
+    default = (
+        opts.index("RELIANCE")
+        if "RELIANCE" in opts else 0
+    )
 
     symbol = st.selectbox(
         "Stock निवडा",
@@ -94,7 +98,7 @@ if names:
     )
 else:
     symbol = st.text_input(
-        "NSE Symbol",
+        "NSE Stock Symbol",
         "RELIANCE"
     ).strip().upper()
 
@@ -102,6 +106,7 @@ else:
 
 @st.cache_data(ttl=900, show_spinner=False)
 def load(symbol, period, interval):
+
     df = yf.download(
         symbol + ".NS",
         period=period,
@@ -125,7 +130,9 @@ def load(symbol, period, interval):
     df = df[cols].copy()
 
     for c in cols:
-        df[c] = pd.to_numeric(df[c], errors="coerce")
+        df[c] = pd.to_numeric(
+            df[c], errors="coerce"
+        )
 
     return df.dropna(
         subset=["Open", "High", "Low", "Close"]
@@ -134,6 +141,7 @@ def load(symbol, period, interval):
 # ---------- RSI ----------
 
 def calc_rsi(close, period=14):
+
     delta = close.diff()
 
     gain = delta.clip(lower=0)
@@ -168,6 +176,7 @@ def calc_rsi(close, period=14):
 # ---------- ATR ----------
 
 def calc_atr(df, period=14):
+
     prev = df["Close"].shift(1)
 
     tr = pd.concat([
@@ -185,13 +194,16 @@ def calc_atr(df, period=14):
 # ---------- Indicators ----------
 
 def indicators(df, mode, cfg):
+
     df = df.copy()
 
     df["RSI"] = calc_rsi(df["Close"])
     df["ATR"] = calc_atr(df)
+
     df["VOL20"] = df["Volume"].rolling(20).mean()
 
     if mode == "🔴 Intraday":
+
         df["Fast"] = df["Close"].ewm(
             span=9, adjust=False
         ).mean()
@@ -200,19 +212,27 @@ def indicators(df, mode, cfg):
             span=21, adjust=False
         ).mean()
 
-        # Daily session VWAP
         dates = pd.Index(df.index.date)
 
         typical = (
-            df["High"] + df["Low"] + df["Close"]
+            df["High"] +
+            df["Low"] +
+            df["Close"]
         ) / 3
 
         pv = typical * df["Volume"]
 
         cum_pv = pv.groupby(dates).cumsum()
-        cum_vol = df["Volume"].groupby(dates).cumsum()
 
-        df["VWAP"] = cum_pv / cum_vol.replace(0, np.nan)
+        cum_vol = (
+            df["Volume"]
+            .groupby(dates)
+            .cumsum()
+        )
+
+        df["VWAP"] = (
+            cum_pv / cum_vol.replace(0, np.nan)
+        )
 
         trend = (
             (df["Close"] > df["VWAP"]) &
@@ -225,6 +245,7 @@ def indicators(df, mode, cfg):
         )
 
     else:
+
         df["Fast"] = df["Close"].rolling(
             cfg["fast"]
         ).mean()
@@ -248,12 +269,18 @@ def indicators(df, mode, cfg):
         (df["RSI"] <= 65)
     )
 
-    volume_ok = df["Volume"] > df["VOL20"]
+    volume_ok = (
+        df["Volume"] > df["VOL20"]
+    )
 
     df["BUY"] = trend & rsi_ok & volume_ok
 
-    # Strong BUY साठी अतिरिक्त breakout condition
-    previous_high = df["High"].rolling(20).max().shift(1)
+    previous_high = (
+        df["High"]
+        .rolling(20)
+        .max()
+        .shift(1)
+    )
 
     df["STRONG_BUY"] = (
         df["BUY"] &
@@ -267,6 +294,7 @@ def indicators(df, mode, cfg):
 # ---------- Signal ----------
 
 def get_signal(row):
+
     if bool(row["STRONG_BUY"]):
         return "🟢 STRONG BUY"
 
@@ -278,95 +306,181 @@ def get_signal(row):
 
     return "🟡 WAIT"
 
-# ---------- Backtest ----------
+# ---------- Backtesting ----------
 
-def backtest(df, mode, charge=0.0015):
-    """
-    Simplified signal-following backtest.
-
-    Signals use completed bars.
-    Position applies from next bar.
-
-    Intraday positions are closed at session end.
-    ATR stop and target are NOT executed here.
-    """
+def backtest(df, mode, cfg, charge=0.0015):
 
     clean = df.dropna(
-        subset=["Fast", "Slow", "RSI", "ATR", "VOL20"]
+        subset=[
+            "Fast", "Slow", "RSI",
+            "ATR", "VOL20"
+        ]
     ).copy()
 
     if len(clean) < 3:
         return None
 
-    signal = clean["BUY"].astype(int)
+    cash = 1.0
+    quantity = 0.0
 
-    position = signal.shift(1).fillna(0)
+    entry_value = 0.0
+    entry_price = 0.0
+    stop = 0.0
+    target = 0.0
 
-    if mode == "🔴 Intraday":
-        session = pd.Series(
-            clean.index.date,
-            index=clean.index
+    trades = []
+    equity_values = []
+
+    dates = pd.Index(clean.index.date)
+
+    for i in range(len(clean)):
+
+        row = clean.iloc[i]
+
+        current_open = float(row["Open"])
+        high = float(row["High"])
+        low = float(row["Low"])
+        close = float(row["Close"])
+
+        # Entry uses previous completed bar's signal.
+        if i > 0 and quantity == 0:
+
+            previous = clean.iloc[i - 1]
+
+            same_day = dates[i] == dates[i - 1]
+
+            allowed = (
+                mode != "🔴 Intraday" or same_day
+            )
+
+            if bool(previous["BUY"]) and allowed:
+
+                entry_price = current_open
+
+                atr = float(previous["ATR"])
+
+                stop = max(
+                    0,
+                    entry_price - cfg["atr_mult"] * atr
+                )
+
+                target = (
+                    entry_price +
+                    2 * (entry_price - stop)
+                )
+
+                if entry_price > 0 and stop < entry_price:
+
+                    entry_value = cash
+
+                    # Cost charged on entry
+                    quantity = (
+                        cash * (1 - charge)
+                    ) / entry_price
+
+                    cash = 0.0
+
+        # Manage open trade.
+        if quantity > 0:
+
+            exit_price = None
+
+            # Gap through stop/target at bar open
+            if current_open <= stop:
+                exit_price = current_open
+
+            elif current_open >= target:
+                exit_price = current_open
+
+            # Conservative: stop first if both touched
+            elif low <= stop:
+                exit_price = stop
+
+            elif high >= target:
+                exit_price = target
+
+            # Exit when trend becomes weak
+            elif bool(row["AVOID"]):
+                exit_price = close
+
+            # Intraday: exit at last available bar
+            if mode == "🔴 Intraday":
+
+                last_of_day = (
+                    i == len(clean) - 1 or
+                    dates[i] != dates[i + 1]
+                )
+
+                if last_of_day and exit_price is None:
+                    exit_price = close
+
+            if exit_price is not None:
+
+                cash = (
+                    quantity *
+                    exit_price *
+                    (1 - charge)
+                )
+
+                trade_return = (
+                    cash / entry_value - 1
+                )
+
+                trades.append(trade_return)
+
+                quantity = 0.0
+
+        equity = (
+            cash if quantity == 0
+            else quantity * close
         )
 
-        same_day = session.eq(session.shift(1))
-        position = position.where(same_day, 0)
+        equity_values.append(equity)
 
-    returns = clean["Close"].pct_change().fillna(0)
+    # Mark open trade to market, without assuming exit
+    equity = pd.Series(
+        equity_values,
+        index=clean.index
+    )
 
-    # No overnight returns in intraday mode
-    if mode == "🔴 Intraday":
-        returns = returns.where(same_day, 0)
-
-    turnover = position.diff().abs().fillna(0)
-    turnover.iloc[0] = position.iloc[0]
-
-    net = position * returns - turnover * charge
-
-    strategy = (1 + net).cumprod()
-    hold = (1 + clean["Close"].pct_change().fillna(0)).cumprod()
+    hold = (
+        clean["Close"] /
+        clean["Close"].iloc[0]
+    )
 
     drawdown = (
-        strategy / strategy.cummax() - 1
+        equity / equity.cummax() - 1
     ).min() * 100
 
-    # Approximate completed position segments
-    starts = (position == 1) & (position.shift(1).fillna(0) == 0)
-    ends = (position == 0) & (position.shift(1).fillna(0) == 1)
+    wins = sum(x > 0 for x in trades)
 
-    trade_returns = []
-    active = False
-    wealth = 1.0
+    win_rate = (
+        100 * wins / len(trades)
+        if trades else None
+    )
 
-    for i in range(len(position)):
-        if starts.ilocactive = True
-            wealth = 1.0
+    gains = sum(x for x in trades if x > 0)
 
-        if active:
-            wealth *= (1 + float(net.iloc[i]))
+    losses = abs(
+        sum(x for x in trades if x < 0)
+    )
 
-        if ends.iloc[i] and active:
-            trade_returns.append(wealth - 1)
-            active = False
-
-    wins = sum(x > 0 for x in trade_returns)
-    total = len(trade_returns)
-
-    win_rate = 100 * wins / total if total else None
-
-    gains = sum(x for x in trade_returns if x > 0)
-    losses = abs(sum(x for x in trade_returns if x < 0))
-
-    profit_factor = gains / losses if losses > 0 else None
+    if losses > 0:
+        profit_factor = gains / losses
+    elif gains > 0:
+        profit_factor = float("inf")
+    else:
+        profit_factor = None
 
     return {
-        "strategy": (strategy.iloc[-1] - 1) * 100,
+        "strategy": (equity.iloc[-1] - 1) * 100,
         "hold": (hold.iloc[-1] - 1) * 100,
         "drawdown": drawdown,
+        "trades": len(trades),
         "win_rate": win_rate,
         "profit_factor": profit_factor,
-        "trades": total,
         "equity": pd.DataFrame({
-            "Strategy": strategy,
+            "Strategy": equity,
             "Buy & Hold": hold
         })
     }
@@ -378,25 +492,31 @@ if not symbol:
     st.stop()
 
 try:
+
     df = load(
         symbol,
         cfg["period"],
         cfg["interval"]
     )
+
 except Exception as e:
+
     st.error(f"Data Error: {e}")
     st.stop()
 
 if len(df) < cfg["min_bars"]:
+
     st.error(
-        "या Mode साठी पुरेसा Data मिळाला नाही. "
-        "दुसरा Stock किंवा Mode निवडा."
+        "या Stock साठी पुरेसा Data नाही."
     )
     st.stop()
 
 df = indicators(df, mode, cfg)
 
-required = ["Fast", "Slow", "RSI", "ATR", "VOL20"]
+required = [
+    "Fast", "Slow", "RSI",
+    "ATR", "VOL20"
+]
 
 if mode == "🔴 Intraday":
     required.append("VWAP")
@@ -404,7 +524,7 @@ if mode == "🔴 Intraday":
 valid = df.dropna(subset=required)
 
 if valid.empty:
-    st.error("Indicators साठी Data अपुरा आहे.")
+    st.error("Indicators तयार झाले नाहीत.")
     st.stop()
 
 last = valid.iloc[-1]
@@ -418,60 +538,100 @@ stop_loss = max(
 )
 
 risk_per_share = price - stop_loss
+
 target = price + 2 * risk_per_share
 
 signal = get_signal(last)
 
+# ---------- Stock Metrics ----------
+
 st.divider()
+
 st.subheader(f"📌 {symbol} | {mode}")
 
 a, b, c = st.columns(3)
 
-a.metric("भाव", f"₹{price:,.2f}")
-b.metric("Stop-loss", f"₹{stop_loss:,.2f}")
-c.metric("Target 1:2", f"₹{target:,.2f}")
+a.metric(
+    "शेअर भाव",
+    f"₹{price:,.2f}"
+)
+
+b.metric(
+    "ATR Stop-loss",
+    f"₹{stop_loss:,.2f}"
+)
+
+c.metric(
+    "Target 1:2",
+    f"₹{target:,.2f}"
+)
 
 st.caption(
     f"Data: {valid.index[-1]} | "
-    "हा शेवटचा उपलब्ध bar आहे, live quote असेलच असे नाही."
+    "हा शेवटचा उपलब्ध भाव आहे."
 )
 
+# ---------- BUY / WAIT / AVOID ----------
+
 if signal == "🟢 STRONG BUY":
-    st.success("🟢 STRONG BUY: अतिरिक्त Breakout अट पूर्ण.")
+
+    st.success(
+        "🟢 STRONG BUY: Trend आणि Breakout अटी पूर्ण."
+    )
 
 elif signal == "🟢 BUY":
-    st.success("🟢 BUY: खरेदीच्या तांत्रिक अटी पूर्ण.")
+
+    st.success(
+        "🟢 BUY: खरेदीच्या तांत्रिक अटी पूर्ण."
+    )
 
 elif signal == "🔴 AVOID":
-    st.error("🔴 AVOID: Trend कमजोर आहे.")
+
+    st.error(
+        "🔴 AVOID: शेअरचा Trend कमजोर."
+    )
 
 else:
-    st.warning("🟡 WAIT: सर्व खरेदीच्या अटी पूर्ण नाहीत.")
+
+    st.warning(
+        "🟡 WAIT: सध्या खरेदीच्या अटी पूर्ण नाहीत."
+    )
 
 st.write(
     f"RSI: {last['RSI']:.1f} | "
     f"ATR: ₹{atr:.2f}"
 )
 
-# ---------- Investment Calculator ----------
+# ---------- Risk Calculator ----------
 
 st.divider()
-st.subheader("💰 Risk Management Calculator")
+
+st.subheader("💰 Investment & Risk Calculator")
 
 risk_budget = capital * risk_pct / 100
 
-if price <= 0 or risk_per_share <= 0:
-    st.warning("Risk Calculation उपलब्ध नाही.")
-else:
+if price > 0 and risk_per_share > 0:
+
     affordable_qty = int(capital // price)
 
-    risk_qty = int(risk_budget // risk_per_share)
+    risk_qty = int(
+        risk_budget // risk_per_share
+    )
 
-    quantity = min(affordable_qty, risk_qty)
+    quantity = min(
+        affordable_qty,
+        risk_qty
+    )
 
     investment = quantity * price
-    planned_loss = quantity * risk_per_share
-    planned_profit = quantity * (target - price)
+
+    planned_loss = (
+        quantity * risk_per_share
+    )
+
+    planned_profit = (
+        quantity * (target - price)
+    )
 
     a, b = st.columns(2)
 
@@ -481,19 +641,19 @@ else:
     )
 
     b.metric(
-        "नियोजित Shares",
+        "Shares",
         quantity
     )
 
     a, b = st.columns(2)
 
     a.metric(
-        "गुंतवणूक",
+        "Investment",
         f"₹{investment:,.2f}"
     )
 
     b.metric(
-        "Stop-loss वर नुकसान",
+        "Stop-loss नुकसान",
         f"₹{planned_loss:,.2f}"
     )
 
@@ -504,40 +664,51 @@ else:
 
     if quantity == 0:
         st.info(
-            "या भांडवलात आणि Risk Limit मध्ये "
-            "एकही शेअर घेणे शक्य नाही."
+            "या Risk Limit मध्ये एकही शेअर "
+            "घेणे शक्य नाही."
         )
 
     st.caption(
-        "हे नियोजन आहे, नुकसानाची कमाल हमी नाही. "
-        "Gap, slippage आणि charges मुळे नुकसान वाढू शकते."
+        "Brokerage, taxes आणि slippage धरलेले नाहीत. "
+        "प्रत्यक्ष नुकसान Risk Budget पेक्षा जास्त होऊ शकते."
     )
 
-# ---------- Chart ----------
+else:
+    st.warning("Risk Calculation उपलब्ध नाही.")
+
+# ---------- Price Chart ----------
 
 st.divider()
+
 st.subheader("📉 Price Chart")
 
-chart_cols = ["Close", "Fast", "Slow"]
+chart_cols = [
+    "Close", "Fast", "Slow"
+]
 
 if mode == "🔴 Intraday":
     chart_cols.append("VWAP")
 
 chart = valid[chart_cols].tail(250).copy()
 
-# Numeric X axis avoids timezone/chart rendering issues
-chart = chart.reset_index(drop=True)
+# Preserve actual timestamps for chart
+chart = chart.apply(
+    pd.to_numeric,
+    errors="coerce"
+)
 
 st.line_chart(chart)
 
-# ---------- Backtesting ----------
+# ---------- Backtest ----------
 
 st.divider()
+
 st.subheader("📊 Historical Backtest")
 
-bt = backtest(df, mode)
+bt = backtest(df, mode, cfg)
 
 if bt:
+
     a, b, c = st.columns(3)
 
     a.metric(
@@ -546,7 +717,7 @@ if bt:
     )
 
     b.metric(
-        "Buy & Hold Return",
+        "Buy & Hold",
         f"{bt['hold']:.1f}%"
     )
 
@@ -562,28 +733,39 @@ if bt:
         bt["trades"]
     )
 
-    a2 = (
+    win_text = (
         f"{bt['win_rate']:.1f}%"
         if bt["win_rate"] is not None
         else "N/A"
     )
 
-    b.metric("Win Rate", a2)
-
-    pf = (
-        f"{bt['profit_factor']:.2f}"
-        if bt["profit_factor"] is not None
-        else "N/A"
+    b.metric(
+        "Win Rate",
+        win_text
     )
 
-    c.metric("Profit Factor", pf)
+    pf = bt["profit_factor"]
+
+    if pf is None:
+        pf_text = "N/A"
+    elif np.isinf(pf):
+        pf_text = "No losses"
+    else:
+        pf_text = f"{pf:.2f}"
+
+    c.metric(
+        "Profit Factor",
+        pf_text
+    )
 
     st.line_chart(bt["equity"])
 
     st.caption(
-        "Simplified Backtest: ATR stop/target execution, "
-        "tax, slippage आणि realistic fill prices नाहीत. "
-        "Win Rate आणि Profit Factor हे अंदाजे आहेत."
+        "Backtest मध्ये पुढील bar च्या Open वर entry, "
+        "ATR stop/target आणि अंदाजे 0.15% entry/exit "
+        "charges आहेत. Intraday मध्ये session-end exit "
+        "धरला आहे. Slippage, taxes आणि market impact "
+        "धरलेले नाहीत. हा simplified model आहे."
     )
 
 # ---------- Signal List ----------
@@ -594,14 +776,19 @@ if st.button(
     "📋 आजची Signal List",
     use_container_width=True
 ):
+
     rows = []
 
     progress = st.progress(0)
 
     for i, s in enumerate(STOCKS):
-        progress.progress((i + 1) / len(STOCKS))
+
+        progress.progress(
+            (i + 1) / len(STOCKS)
+        )
 
         try:
+
             data = load(
                 s,
                 cfg["period"],
@@ -611,9 +798,13 @@ if st.button(
             if len(data) < cfg["min_bars"]:
                 continue
 
-            data = indicators(data, mode, cfg)
+            data = indicators(
+                data, mode, cfg
+            )
 
-            clean = data.dropna(subset=required)
+            clean = data.dropna(
+                subset=required
+            )
 
             if clean.empty:
                 continue
@@ -632,17 +823,21 @@ if st.button(
                 "Stock": s,
                 "Signal": get_signal(row),
                 "भाव ₹": round(p, 2),
-                "RSI": round(float(row["RSI"]), 1),
+                "RSI": round(
+                    float(row["RSI"]), 1
+                ),
                 "Stop-loss ₹": round(sl, 2),
                 "Data": str(clean.index[-1])
             })
 
         except Exception as e:
+
             st.warning(f"{s}: {e}")
 
     progress.empty()
 
     if rows:
+
         result = pd.DataFrame(rows)
 
         order = {
@@ -652,7 +847,9 @@ if st.button(
             "🔴 AVOID": 3
         }
 
-        result["_order"] = result["Signal"].map(order)
+        result["_order"] = (
+            result["Signal"].map(order)
+        )
 
         result = result.sort_values(
             "_order"
@@ -665,10 +862,13 @@ if st.button(
         )
 
         st.caption(
-            "ही यादी निवडलेल्या Trading Mode नुसार आहे. "
-            "सर्व Signals शेवटच्या उपलब्ध डेटावर आधारित आहेत."
+            "Signal List निवडलेल्या Trading Mode नुसार "
+            "शेवटच्या उपलब्ध डेटावर आधारित आहे."
         )
 
     else:
-        st.info("या Mode साठी Stock Data उपलब्ध नाही.")
+
+        st.info(
+            "या Mode साठी Stock Data उपलब्ध नाही."
+        )
         
