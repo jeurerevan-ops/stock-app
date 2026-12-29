@@ -11,11 +11,12 @@ st.set_page_config(
 )
 
 st.title("📈 Stock Signal Pro")
-st.caption("शैक्षणिक वापरासाठी. हा गुंतवणुकीचा सल्ला नाही.")
+st.caption("शैक्षणिक वापरासाठी. गुंतवणुकीचा सल्ला नाही.")
 
 STOCKS = [
-    "RELIANCE", "TCS", "INFY", "HDFCBANK", "ICICIBANK",
-    "SBIN", "ITC", "LT", "BHARTIARTL", "HINDUNILVR"
+    "RELIANCE", "TCS", "INFY", "HDFCBANK",
+    "ICICIBANK", "SBIN", "ITC", "LT",
+    "BHARTIARTL", "HINDUNILVR"
 ]
 
 # ---------- Stock Selection ----------
@@ -29,8 +30,8 @@ if os.path.exists("EQUITY_L.csv"):
             t["SYMBOL"].astype(str),
             t["NAME OF COMPANY"].astype(str)
         ))
-    except (KeyError, ValueError) as e:
-        st.warning(f"CSV वाचताना समस्या: {e}")
+    except (KeyError, ValueError):
+        st.warning("Stock list CSV मध्ये समस्या आहे.")
 
 with st.form("search"):
     if names:
@@ -45,17 +46,17 @@ with st.form("search"):
         )
     else:
         symbol = st.text_input(
-            "Stock Symbol (NSE)",
+            "NSE Stock Symbol",
             "RELIANCE"
         ).strip().upper()
 
-    submitted = st.form_submit_button(
+    st.form_submit_button(
         "🔍 बघा",
         type="primary",
         use_container_width=True
     )
 
-# ---------- Data ----------
+# ---------- Download Data ----------
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def load(symbol, period="5y"):
@@ -70,17 +71,16 @@ def load(symbol, period="5y"):
     if df.empty:
         return pd.DataFrame()
 
-    required = ["Open", "High", "Low", "Close", "Volume"]
+    cols = ["Open", "High", "Low", "Close", "Volume"]
 
-    if not all(col in df.columns for col in required):
+    if not all(c in df.columns for c in cols):
         return pd.DataFrame()
 
-    df = df[required].copy()
-    df = df.dropna(subset=["High", "Low", "Close"])
+    return df[cols].dropna(
+        subset=["High", "Low", "Close"]
+    ).sort_index()
 
-    return df.sort_index()
-
-# ---------- Indicators ----------
+# ---------- RSI ----------
 
 def calc_rsi(close, period=14):
     delta = close.diff()
@@ -102,7 +102,7 @@ def calc_rsi(close, period=14):
 
     rs = avg_gain / avg_loss.replace(0, np.nan)
 
-    rsi = 100 - (100 / (1 + rs))
+    rsi = 100 - 100 / (1 + rs)
 
     rsi = rsi.mask(
         (avg_loss == 0) & (avg_gain > 0), 100
@@ -114,13 +114,15 @@ def calc_rsi(close, period=14):
 
     return rsi
 
+# ---------- ATR ----------
+
 def calc_atr(df, period=14):
-    previous_close = df["Close"].shift(1)
+    prev_close = df["Close"].shift(1)
 
     tr = pd.concat([
         df["High"] - df["Low"],
-        (df["High"] - previous_close).abs(),
-        (df["Low"] - previous_close).abs()
+        (df["High"] - prev_close).abs(),
+        (df["Low"] - prev_close).abs()
     ], axis=1).max(axis=1)
 
     return tr.ewm(
@@ -128,6 +130,8 @@ def calc_atr(df, period=14):
         adjust=False,
         min_periods=period
     ).mean()
+
+# ---------- Indicators ----------
 
 def indicators(df):
     df = df.copy()
@@ -158,15 +162,6 @@ def indicators(df):
 # ---------- Backtesting ----------
 
 def backtest(df, charge=0.0015):
-    """
-    Signal दिवसाच्या closing नंतर तयार होतो.
-    पुढच्या दिवसाच्या close-to-close return वर position लागू होते.
-
-    हे simplified backtest आहे.
-    Actual next-open execution, slippage, taxes आणि
-    ATR stop execution यात समाविष्ट नाही.
-    """
-
     df = df.dropna(
         subset=["SMA20", "SMA50", "RSI", "ATR", "VOL20"]
     ).copy()
@@ -174,37 +169,29 @@ def backtest(df, charge=0.0015):
     if len(df) < 2:
         return None
 
-    signal = df["BUY"].astype(int)
-
-    position = signal.shift(1).fillna(0)
+    position = df["BUY"].astype(int).shift(1).fillna(0)
 
     daily_return = df["Close"].pct_change().fillna(0)
 
     turnover = position.diff().abs()
     turnover.iloc[0] = position.iloc[0]
 
-    strategy_return = (
-        daily_return * position
-        - turnover * charge
-    )
+    net = daily_return * position - turnover * charge
 
-    strategy_equity = (1 + strategy_return).cumprod()
-    hold_equity = (1 + daily_return).cumprod()
+    strategy = (1 + net).cumprod()
+    hold = (1 + daily_return).cumprod()
 
-    strategy_total = (strategy_equity.iloc[-1] - 1) * 100
-    hold_total = (hold_equity.iloc[-1] - 1) * 100
-
-    max_drawdown = (
-        strategy_equity / strategy_equity.cummax() - 1
+    drawdown = (
+        strategy / strategy.cummax() - 1
     ).min() * 100
 
     return {
-        "strategy": strategy_total,
-        "hold": hold_total,
-        "drawdown": max_drawdown,
+        "strategy": (strategy.iloc[-1] - 1) * 100,
+        "hold": (hold.iloc[-1] - 1) * 100,
+        "drawdown": drawdown,
         "equity": pd.DataFrame({
-            "Strategy": strategy_equity,
-            "Buy & Hold": hold_equity
+            "Strategy": strategy,
+            "Buy & Hold": hold
         })
     }
 
@@ -215,13 +202,13 @@ if not symbol:
     st.stop()
 
 try:
-    df = load(symbol, "5y")
+    df = load(symbol)
 except Exception as e:
-    st.error(f"Data मिळवताना समस्या: {e}")
+    st.error(f"Data Error: {e}")
     st.stop()
 
 if len(df) < 100:
-    st.error("या Stock साठी पुरेसा Data मिळाला नाही.")
+    st.error("पुरेसा Stock Data मिळाला नाही.")
     st.stop()
 
 df = indicators(df)
@@ -231,69 +218,104 @@ valid = df.dropna(
 )
 
 if valid.empty:
-    st.error("Indicators तयार करण्यासाठी Data अपुरा आहे.")
+    st.error("Indicators तयार झाले नाहीत.")
     st.stop()
 
 last = valid.iloc[-1]
+
 price = float(last["Close"])
 atr = float(last["ATR"])
 rsi = float(last["RSI"])
 
 stop_loss = max(0, price - 2 * atr)
-risk = price - stop_loss
-target = price + 2 * risk
+risk_per_share = price - stop_loss
+target = price + 2 * risk_per_share
 
 st.subheader(f"📌 {symbol}")
 
 a, b, c = st.columns(3)
 
-a.metric(
-    "सध्याचा उपलब्ध भाव",
-    f"₹{price:,.2f}"
-)
-
-b.metric(
-    "ATR Stop-loss (2× ATR)",
-    f"₹{stop_loss:,.2f}"
-)
-
-c.metric(
-    "काल्पनिक Target (1:2)",
-    f"₹{target:,.2f}"
-)
+a.metric("शेअर भाव", f"₹{price:,.2f}")
+b.metric("ATR Stop-loss", f"₹{stop_loss:,.2f}")
+c.metric("Target (1:2)", f"₹{target:,.2f}")
 
 st.caption(
-    f"Data तारीख: {valid.index[-1]:%d-%m-%Y} | "
-    "Target हा अंदाज आहे, हमी नाही."
+    f"Data तारीख: {valid.index[-1]:%d-%m-%Y}"
 )
 
-# ---------- Signal ----------
+# ---------- BUY / WAIT / AVOID ----------
 
 if bool(last["BUY"]):
     st.success(
-        "🟢 BUY ZONE: Trend, RSI आणि Volume अटी पूर्ण."
+        "🟢 BUY: खरेदीच्या सर्व अटी पूर्ण आहेत."
     )
-
 elif bool(last["AVOID"]):
     st.error(
-        "🔴 AVOID: किंमत SMA50 खाली आणि Trend कमजोर."
+        "🔴 AVOID: शेअरचा Trend कमजोर आहे."
     )
-
 else:
     st.warning(
-        "🟡 WAIT: BUY साठी सर्व अटी पूर्ण झालेल्या नाहीत."
+        "🟡 WAIT: सध्या खरेदीच्या सर्व अटी पूर्ण नाहीत."
     )
 
 st.write(
-    f"**RSI:** {rsi:.1f} | "
-    f"**ATR:** ₹{atr:.2f} | "
-    f"**SMA20:** ₹{last['SMA20']:.2f} | "
-    f"**SMA50:** ₹{last['SMA50']:.2f}"
+    f"RSI: {rsi:.1f} | "
+    f"ATR: ₹{atr:.2f} | "
+    f"SMA20: ₹{last['SMA20']:.2f} | "
+    f"SMA50: ₹{last['SMA50']:.2f}"
 )
+
+# ---------- Investment Calculator ----------
+
+st.divider()
+st.subheader("💰 Investment Calculator")
+
+investment = st.number_input(
+    "किती रुपये गुंतवायचे?",
+    min_value=100.0,
+    max_value=10000000.0,
+    value=10000.0,
+    step=1000.0
+)
+
+quantity = int(investment // price)
+
+total_cost = quantity * price
+unused = investment - total_cost
+
+possible_loss = quantity * risk_per_share
+possible_profit = quantity * (target - price)
+
+if quantity < 1:
+    st.warning("या रकमेत एकही शेअर घेता येणार नाही.")
+else:
+    x, y = st.columns(2)
+
+    x.metric("खरेदी करता येणारे शेअर्स", quantity)
+    y.metric("एकूण गुंतवणूक", f"₹{total_cost:,.2f}")
+
+    x, y = st.columns(2)
+
+    x.metric(
+        "🛑 Stop-loss वर अंदाजे नुकसान",
+        f"₹{possible_loss:,.2f}"
+    )
+
+    y.metric(
+        "🎯 Target वर अंदाजे नफा",
+        f"₹{possible_profit:,.2f}"
+    )
+
+    st.caption(
+        f"शिल्लक रक्कम: ₹{unused:,.2f} | "
+        "Brokerage आणि Tax धरलेले नाहीत. "
+        "Gap-down झाल्यास नुकसान जास्त होऊ शकते."
+    )
 
 # ---------- Chart ----------
 
-st.subheader("📉 Price आणि Moving Averages")
+st.divider()
+st.subheader("📉 Price Chart")
 
 st.line_chart(
     valid[["Close", "SMA20", "SMA50"]].tail(252)
@@ -303,32 +325,32 @@ st.line_chart(
 
 st.subheader("📊 Historical Backtest")
 
-result = backtest(df)
+bt = backtest(df)
 
-if result:
-    x, y, z = st.columns(3)
+if bt:
+    a, b, c = st.columns(3)
 
-    x.metric(
+    a.metric(
         "Strategy Return",
-        f"{result['strategy']:.1f}%"
+        f"{bt['strategy']:.1f}%"
     )
 
-    y.metric(
+    b.metric(
         "Buy & Hold Return",
-        f"{result['hold']:.1f}%"
+        f"{bt['hold']:.1f}%"
     )
 
-    z.metric(
+    c.metric(
         "Max Drawdown",
-        f"{result['drawdown']:.1f}%"
+        f"{bt['drawdown']:.1f}%"
     )
 
-    st.line_chart(result["equity"])
+    st.line_chart(bt["equity"])
 
     st.caption(
-        "Backtest मध्ये प्रत्येक position बदलासाठी "
-        "0.15% अंदाजे charge आहे. Tax, slippage, "
-        "actual execution आणि ATR stop-loss लागू केलेला नाही."
+        "Backtest हा simplified आहे. "
+        "Actual ATR Stop-loss execution, "
+        "slippage आणि tax धरलेले नाहीत."
     )
 
 # ---------- Signal List ----------
@@ -347,7 +369,7 @@ if st.button(
         progress.progress((i + 1) / len(STOCKS))
 
         try:
-            data = load(s, "5y")
+            data = load(s)
 
             if len(data) < 100:
                 continue
@@ -373,13 +395,17 @@ if st.button(
             else:
                 signal = "🟡 WAIT"
 
-            bt = backtest(data)
+            result = backtest(data)
 
             rows.append({
                 "Stock": s,
                 "Signal": signal,
-                "भाव ₹": round(float(latest["Close"]), 2),
-                "RSI": round(float(latest["RSI"]), 1),
+                "भाव ₹": round(
+                    float(latest["Close"]), 2
+                ),
+                "RSI": round(
+                    float(latest["RSI"]), 1
+                ),
                 "Stop-loss ₹": round(
                     max(
                         0,
@@ -388,10 +414,12 @@ if st.button(
                     ), 2
                 ),
                 "Strategy %": (
-                    round(bt["strategy"], 1) if bt else None
+                    round(result["strategy"], 1)
+                    if result else None
                 ),
                 "Hold %": (
-                    round(bt["hold"], 1) if bt else None
+                    round(result["hold"], 1)
+                    if result else None
                 )
             })
 
@@ -423,10 +451,6 @@ if st.button(
             use_container_width=True
         )
 
-        st.caption(
-            "Signal List मध्ये BUY, WAIT आणि AVOID "
-            "सर्व शेअर्स दाखवले आहेत."
-        )
     else:
-        st.info("Signal List साठी Data उपलब्ध नाही.")
+        st.info("Stock Data उपलब्ध नाही.")
         
