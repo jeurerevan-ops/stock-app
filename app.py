@@ -1231,3 +1231,175 @@ st.caption(
     "Brokerage, taxes आणि slippage धरलेले नाहीत. "
     "Session बंद झाल्यास नोंदी नष्ट होऊ शकतात."
 )
+
+# ==========================================
+# PROFIT PROTECTION MODE
+# ==========================================
+
+st.divider()
+st.header("🛡️ Profit Protection Mode")
+
+st.caption(
+    "Educational analysis only. "
+    "No guaranteed profits or automatic orders."
+)
+
+# ---------- NIFTY 50 Trend ----------
+
+st.subheader("📊 NIFTY 50 Market Trend")
+
+@st.cache_data(ttl=900, show_spinner=False)
+def load_nifty():
+    data = yf.download(
+        "^NSEI",
+        period="1y",
+        interval="1d",
+        auto_adjust=True,
+        multi_level_index=False,
+        progress=False
+    )
+
+    if isinstance(data.columns, pd.MultiIndex):
+        data.columns = data.columns.get_level_values(0)
+
+    if data.empty or "Close" not in data:
+        return pd.DataFrame()
+
+    return data.dropna(subset=["Close"])
+
+try:
+    nifty = load_nifty()
+
+    if len(nifty) >= 200:
+        nifty["SMA50"] = nifty["Close"].rolling(50).mean()
+        nifty["SMA200"] = nifty["Close"].rolling(200).mean()
+
+        n = nifty.iloc[-1]
+
+        nifty_bullish = (
+            n["Close"] > n["SMA50"] and
+            n["SMA50"] > n["SMA200"]
+        )
+
+        if nifty_bullish:
+            st.success(
+                "🟢 NIFTY Trend Positive"
+            )
+        else:
+            st.warning(
+                "🟡 NIFTY Trend Weak / Mixed"
+            )
+
+        st.metric(
+            "NIFTY 50",
+            f"{float(n['Close']):,.2f}"
+        )
+
+        st.caption(
+            f"NIFTY Data: {nifty.index[-1]}"
+        )
+
+    else:
+        st.info("NIFTY Trend साठी पुरेसा Data नाही.")
+
+except Exception as e:
+    st.warning(f"NIFTY Data Error: {e}")
+
+# ---------- Trailing Stop Calculator ----------
+
+st.divider()
+st.subheader("🛑 Trailing Stop-loss Calculator")
+
+entry = st.number_input(
+    "Entry Price ₹",
+    min_value=0.01,
+    value=float(round(max(price, 0.01), 2)),
+    key="protect_entry"
+)
+
+highest = st.number_input(
+    "Entry नंतरचा Highest Price ₹",
+    min_value=0.01,
+    value=float(round(max(price, 0.01), 2)),
+    key="protect_high"
+)
+
+initial_sl = st.number_input(
+    "Initial Stop-loss ₹",
+    min_value=0.0,
+    value=float(round(stop_loss, 2)),
+    key="protect_sl"
+)
+
+trail_pct = st.slider(
+    "Trailing Stop %",
+    min_value=0.5,
+    max_value=10.0,
+    value=2.0,
+    step=0.5
+)
+
+if highest < entry:
+    st.warning(
+        "Highest Price हा Entry Price पेक्षा "
+        "कमी नसावा."
+    )
+elif initial_sl >= entry:
+    st.warning(
+        "Long Trade साठी Initial Stop-loss "
+        "Entry Price पेक्षा कमी असावा."
+    )
+else:
+    trailing_sl = highest * (1 - trail_pct / 100)
+
+    protected_sl = max(initial_sl, trailing_sl)
+
+    st.metric(
+        "🛡️ Suggested Trailing Stop",
+        f"₹{protected_sl:,.2f}"
+    )
+
+    if protected_sl > entry:
+        st.success(
+            "✅ Stop-loss Entry पेक्षा वर आहे. "
+            "व्यवहार खर्च वगळता नफा सुरक्षित "
+            "करण्याची शक्यता आहे."
+        )
+    else:
+        st.info(
+            "Stop-loss अजून Entry पेक्षा वर नाही."
+        )
+
+    st.caption(
+        "हा Calculator आहे. Stop-loss आपोआप "
+        "Broker कडे Place किंवा Update होत नाही. "
+        "Gap-down मध्ये Exit कमी भावाला होऊ शकतो."
+    )
+
+# ---------- Profit Protection ----------
+
+st.divider()
+st.subheader("💰 Profit Protection Calculator")
+
+protect_qty = st.number_input(
+    "Shares Quantity",
+    min_value=1,
+    value=1,
+    step=1,
+    key="protect_qty"
+)
+
+if highest >= entry and initial_sl < entry:
+
+    current_pnl = (price - entry) * protect_qty
+
+    stop_pnl = (
+        protected_sl - entry
+    ) * protect_qty
+
+    a, b = st.columns(2)
+
+    a.metric(
+        "Current Paper P/L",
+        f"₹{current_p
+        
