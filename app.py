@@ -12,12 +12,10 @@ MODES = {"Intraday": ("1mo", "5m", 9, 21, 1.5),
          "Swing": ("5y", "1d", 20, 50, 2.0),
          "Long Term": ("10y", "1wk", 10, 40, 3.0)}
 
-BIG = """ADANIENT ADANIPORTS APOLLOHOSP ASIANPAINT AXISBANK BAJAJ-AUTO
-BAJFINANCE BAJAJFINSV BEL BHARTIARTL CIPLA COALINDIA DRREDDY EICHERMOT
-ETERNAL GRASIM HCLTECH HDFCBANK HDFCLIFE HINDALCO HINDUNILVR ICICIBANK ITC
-INFY INDIGO JSWSTEEL JIOFIN KOTAKBANK LT M&M MARUTI MAXHEALTH NTPC
-NESTLEIND ONGC POWERGRID RELIANCE SBILIFE SHRIRAMFIN SBIN SUNPHARMA TCS
-TATACONSUM TATASTEEL TECHM TITAN TMPV TRENT ULTRACEMCO WIPRO""".split()
+# market list मिळाली नाही तरच वापरायची backup list
+BACKUP = """RELIANCE TCS INFY HDFCBANK ICICIBANK SBIN ITC LT BHARTIARTL
+HINDUNILVR AXISBANK KOTAKBANK BAJFINANCE MARUTI SUNPHARMA TITAN NTPC ONGC
+POWERGRID TATASTEEL JSWSTEEL HCLTECH WIPRO TECHM COALINDIA M&M""".split()
 
 # ---------- Data ----------
 def clean(d):
@@ -41,12 +39,21 @@ def load(sym, period, interval):
 def live(sym):
     return fetch(sym, "5d", "1m")
 
-@st.cache_data(ttl=300, show_spinner=False)
-def load_many(period, interval):
-    return yf.download([s + ".NS" for s in BIG], period=period,
-                       interval=interval, auto_adjust=True,
-                       group_by="ticker", progress=False)
+@st.cache_data(ttl=120, show_spinner=False)
+def active_stocks():
+    Q = yf.EquityQuery
+    q = Q("and", [Q("eq", ["region", "in"]),
+                  Q("eq", ["exchange", "NSI"]),
+                  Q("gt", ["intradaymarketcap", 100_000_000_000])])
+    res = yf.screen(q, sortField="dayvolume", sortAsc=False, size=50)
+    return [x["symbol"] for x in res["quotes"] if x["symbol"].endswith(".NS")]
 
+@st.cache_data(ttl=120, show_spinner=False)
+def scan_data(tickers, period, interval):
+    return yf.download(list(tickers), period=period, interval=interval,
+                       auto_adjust=True, group_by="ticker", progress=False)
+
+# ---------- हिशोब ----------
 def analyse(d, fast, slow):
     d = d.copy()
     c = d["Close"]
@@ -64,11 +71,13 @@ def analyse(d, fast, slow):
     d["AVOID"] = (c < d["Slow"]) & (d["Fast"] < d["Slow"])
     return d.dropna(subset=["Slow"])
 
+def market_hours():
+    now = pd.Timestamp.now(tz="Asia/Kolkata")
+    return now.weekday() < 5 and "09:15" <= now.strftime("%H:%M") <= "15:30"
+
 def market_open(last_time):
     now = pd.Timestamp.now(tz="Asia/Kolkata")
-    hhmm = now.strftime("%H:%M")
-    return (now.weekday() < 5 and "09:15" <= hhmm <= "15:30"
-            and now - last_time < pd.Timedelta(minutes=20))
+    return market_hours() and now - last_time < pd.Timedelta(minutes=20)
 
 def backtest(d, mult, intraday):
     cash, qty, stop, start, trades = 1.0, 0.0, 0.0, 1.0, []
@@ -121,7 +130,7 @@ def size(price, gap):
         return 0
     return min(int(capital * risk / 100 // gap), int(capital // price))
 
-# ---------- Live भाव + निर्णय (दर 10 seconds) ----------
+# ---------- Live भाव + निर्णय ----------
 @st.fragment(run_every=10)
 def decision(sym):
     now = live(sym)
@@ -158,11 +167,55 @@ def decision(sym):
 
 decision(symbol)
 
+# ---------- Automatic list ----------
+@st.fragment(run_every=120)
+def auto_list():
+    st.subheader("📋 आत्ता अटीत बसणारे stocks")
+    try:
+        tickers = active_stocks()
+        source = "जास्त volume वाले"
+    except Exception:
+        tickers = []
+    if not tickers:
+        tickers = [s + ".NS" for s in BACKUP]
+        source = "backup list मधले"
+    data = scan_data(tuple(tickers), period, interval)
+
+    rows = []
+    for t in tickers:
+        try:
+            x = clean(data[t])
+        except KeyError:
+            continue
+        if len(x) <= slow + 2:
+            continue
+        d = analyse(x, fast, slow)
+        r = d.iloc[-1]
+        if not r["BUY"]:
+            continue
+        p, gap = float(r["Close"]), mult * float(r["ATR"])
+        strat, hold, n = backtest(d, mult, mode == "Intraday")
+        rows.append({"Stock": t[:-3], "भाव": round(p, 2),
+                     "Shares": size(p, gap), "Stop-loss": round(p - gap, 2),
+                     "नियम %": round(float(strat), 1),
+                     "hold %": round(float(hold), 1)})
+    if not market_hours():
+        st.info("⏸️ Market बंद आहे. ही list जुन्या भावावर आहे.")
+    if rows:
+        st.dataframe(rows, hide_index=True)
+    else:
+        st.info("आत्ता एकही stock अटीत बसत नाही.")
+    now = pd.Timestamp.now(tz="Asia/Kolkata")
+    st.caption(f"{now:%H:%M} ला {len(tickers)} {source} stocks तपासले. "
+               "खरेदीचा सल्ला नाही.")
+
+auto_list()
+
 # ---------- नियम किती चालला ----------
 raw = load(symbol, period, interval)
 if len(raw) > slow + 2:
     strat, hold, n = backtest(analyse(raw, fast, slow), mult, mode == "Intraday")
-    st.subheader("📊 हा नियम आधी किती चालला?")
+    st.subheader(f"📊 {symbol} वर हा नियम किती चालला?")
     st.write(f"नियम: **{strat:.1f}%** | फक्त hold: **{hold:.1f}%** | Trades: {n}")
     if strat <= 0 or strat < hold:
         st.warning("⚠️ या stock वर हा नियम फायद्याचा किंवा hold पेक्षा चांगला ठरला नाही.")
@@ -181,39 +234,6 @@ if not h.empty:
                       xaxis_rangeslider_visible=False)
     fig.update_xaxes(type="category", nticks=5)
     st.plotly_chart(fig, use_container_width=True)
-
-# ---------- 50 stocks तपासणी ----------
-if st.button("🔎 50 stocks तपासा", use_container_width=True):
-    with st.spinner("तपासत आहे..."):
-        data = load_many(period, interval)
-        rows = []
-        for s in BIG:
-            try:
-                x = clean(data[s + ".NS"])
-            except KeyError:
-                continue
-            if len(x) <= slow + 2:
-                continue
-            d = analyse(x, fast, slow)
-            r = d.iloc[-1]
-            score = (int(r["Close"] > r["Fast"]) + int(r["Fast"] > r["Slow"])
-                     + int(50 <= r["RSI"] <= 65))
-            strat, hold, n = backtest(d, mult, mode == "Intraday")
-            rows.append({"Stock": s, "अटी": score,
-                         "भाव": round(float(r["Close"]), 2),
-                         "नियम %": round(float(strat), 1),
-                         "hold %": round(float(hold), 1)})
-        rows.sort(key=lambda z: (z["अटी"], z["नियम %"]), reverse=True)
-        stamp = pd.Timestamp.now(tz="Asia/Kolkata").strftime("%H:%M")
-        st.session_state.scan = (mode, stamp, rows)
-
-scan = st.session_state.get("scan")
-if scan and scan[0] == mode:
-    if scan[2]:
-        st.dataframe(scan[2], hide_index=True)
-        st.caption(f"{scan[1]} ला तपासलं. अटी 3 = तिन्ही पूर्ण. खरेदीचा सल्ला नाही.")
-    else:
-        st.info("Data मिळाला नाही")
 
 # ---------- Paper Trading ----------
 st.divider()
@@ -253,7 +273,7 @@ for s, (q, entry) in list(ss.pos.items()):
 
 st.caption("शिकण्यासाठी. खरेदीचा सल्ला नाही. App बंद झालं तर नोंदी जाऊ शकतात.")
 
-# ---------- Auto refresh (दर 30 seconds) ----------
+# ---------- Auto refresh ----------
 @st.fragment(run_every=30)
 def auto_refresh():
     if time.time() - st.session_state.last_run >= 25:
