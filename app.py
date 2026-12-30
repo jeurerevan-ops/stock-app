@@ -1,4 +1,5 @@
 import os
+import time
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
@@ -10,19 +11,27 @@ st.set_page_config(page_title="Stock Signal", page_icon="📈")
 MODES = {"Intraday": ("1mo", "5m", 9, 21, 1.5),
          "Swing": ("5y", "1d", 20, 50, 2.0),
          "Long Term": ("10y", "1wk", 10, 40, 3.0)}
-TOP = ["RELIANCE", "TCS", "INFY", "HDFCBANK", "ICICIBANK",
-       "SBIN", "ITC", "LT", "BHARTIARTL", "HINDUNILVR"]
+
+BIG = """ADANIENT ADANIPORTS APOLLOHOSP ASIANPAINT AXISBANK BAJAJ-AUTO
+BAJFINANCE BAJAJFINSV BEL BHARTIARTL CIPLA COALINDIA DRREDDY EICHERMOT
+ETERNAL GRASIM HCLTECH HDFCBANK HDFCLIFE HINDALCO HINDUNILVR ICICIBANK ITC
+INFY INDIGO JSWSTEEL JIOFIN KOTAKBANK LT M&M MARUTI MAXHEALTH NTPC
+NESTLEIND ONGC POWERGRID RELIANCE SBILIFE SHRIRAMFIN SBIN SUNPHARMA TCS
+TATACONSUM TATASTEEL TECHM TITAN TMPV TRENT ULTRACEMCO WIPRO""".split()
 
 # ---------- Data ----------
-def fetch(sym, period, interval):
-    d = yf.download(sym + ".NS", period=period, interval=interval,
-                    auto_adjust=True, multi_level_index=False, progress=False)
+def clean(d):
     if d.empty:
         return d
     d = d.dropna(subset=["Open", "High", "Low", "Close"])
     if d.index.tz is not None:
         d.index = d.index.tz_convert("Asia/Kolkata")
     return d
+
+def fetch(sym, period, interval):
+    return clean(yf.download(sym + ".NS", period=period, interval=interval,
+                             auto_adjust=True, multi_level_index=False,
+                             progress=False))
 
 @st.cache_data(ttl=60, show_spinner=False)
 def load(sym, period, interval):
@@ -31,6 +40,12 @@ def load(sym, period, interval):
 @st.cache_data(ttl=8, show_spinner=False)
 def live(sym):
     return fetch(sym, "5d", "1m")
+
+@st.cache_data(ttl=300, show_spinner=False)
+def load_many(period, interval):
+    return yf.download([s + ".NS" for s in BIG], period=period,
+                       interval=interval, auto_adjust=True,
+                       group_by="ticker", progress=False)
 
 def analyse(d, fast, slow):
     d = d.copy()
@@ -121,6 +136,7 @@ def decision(sym):
         old = closes.iloc[-2]
         change = f"{p - old:+.2f} ({(p / old - 1) * 100:+.2f}%)"
     st.metric(f"{sym} ({now.index[-1]:%d-%m %H:%M})", f"₹{p:,.2f}", change)
+    st.caption(f"🔄 शेवटचं तपासलं: {pd.Timestamp.now(tz='Asia/Kolkata'):%H:%M:%S}")
 
     r = analyse(raw, fast, slow).iloc[-1]
     if not market_open(now.index[-1]):
@@ -166,22 +182,38 @@ if not h.empty:
     fig.update_xaxes(type="category", nticks=5)
     st.plotly_chart(fig, use_container_width=True)
 
-# ---------- BUY list ----------
-if st.button("📋 आज BUY अटीतले stocks", use_container_width=True):
-    rows = []
-    for s in TOP:
-        x, now = load(s, period, interval), live(s)
-        if len(x) <= slow + 2 or now.empty or not market_open(now.index[-1]):
-            continue
-        r = analyse(x, fast, slow).iloc[-1]
-        p, gap = float(now["Close"].iloc[-1]), mult * float(r["ATR"])
-        if r["BUY"] and size(p, gap) > 0:
-            rows.append({"Stock": s, "Shares": size(p, gap), "भाव": round(p, 2),
-                         "Stop-loss": round(p - gap, 2)})
-    if rows:
-        st.dataframe(rows, hide_index=True)
+# ---------- 50 stocks तपासणी ----------
+if st.button("🔎 50 stocks तपासा", use_container_width=True):
+    with st.spinner("तपासत आहे..."):
+        data = load_many(period, interval)
+        rows = []
+        for s in BIG:
+            try:
+                x = clean(data[s + ".NS"])
+            except KeyError:
+                continue
+            if len(x) <= slow + 2:
+                continue
+            d = analyse(x, fast, slow)
+            r = d.iloc[-1]
+            score = (int(r["Close"] > r["Fast"]) + int(r["Fast"] > r["Slow"])
+                     + int(50 <= r["RSI"] <= 65))
+            strat, hold, n = backtest(d, mult, mode == "Intraday")
+            rows.append({"Stock": s, "अटी": score,
+                         "भाव": round(float(r["Close"]), 2),
+                         "नियम %": round(float(strat), 1),
+                         "hold %": round(float(hold), 1)})
+        rows.sort(key=lambda z: (z["अटी"], z["नियम %"]), reverse=True)
+        stamp = pd.Timestamp.now(tz="Asia/Kolkata").strftime("%H:%M")
+        st.session_state.scan = (mode, stamp, rows)
+
+scan = st.session_state.get("scan")
+if scan and scan[0] == mode:
+    if scan[2]:
+        st.dataframe(scan[2], hide_index=True)
+        st.caption(f"{scan[1]} ला तपासलं. अटी 3 = तिन्ही पूर्ण. खरेदीचा सल्ला नाही.")
     else:
-        st.info("आत्ता list रिकामी आहे (अटीत stock नाही किंवा market बंद).")
+        st.info("Data मिळाला नाही")
 
 # ---------- Paper Trading ----------
 st.divider()
@@ -220,3 +252,12 @@ for s, (q, entry) in list(ss.pos.items()):
         st.rerun()
 
 st.caption("शिकण्यासाठी. खरेदीचा सल्ला नाही. App बंद झालं तर नोंदी जाऊ शकतात.")
+
+# ---------- Auto refresh (दर 30 seconds) ----------
+@st.fragment(run_every=30)
+def auto_refresh():
+    if time.time() - st.session_state.last_run >= 25:
+        st.rerun()
+
+st.session_state.last_run = time.time()
+auto_refresh()
